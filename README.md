@@ -132,7 +132,7 @@ pagos
 
 ## 👤 Autor
 
-**Jorge** · Tecnología en Análisis y Desarrollo de Software - SENA
+**Jorge Martinez** · Tecnología en Análisis y Desarrollo de Software - SENA
 📍 Colombia · 2026
 
 ---
