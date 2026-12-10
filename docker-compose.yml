@@ -1,0 +1,25 @@
+# Levanta Parqeo con un solo comando:  docker compose up
+# Luego abre http://localhost:8080/login.php  (admin / 1234)
+services:
+  db:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: parqeo
+      TZ: America/Bogota
+    volumes:
+      - ./parqeo.sql:/docker-entrypoint-initdb.d/parqeo.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-pparqeo"]
+      interval: 5s
+      retries: 20
+
+  app:
+    build: .
+    ports:
+      - "8080:80"
+    environment:
+      DB_HOST: db
+      DB_PASS: parqeo
+    depends_on:
+      db:
+        condition: service_healthy

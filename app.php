@@ -1,6 +1,7 @@
 <?php
 session_start();
-include 'conexion.php';
+require 'conexion.php';
+require 'tarifas.php';
 
 // ─── Autenticación ────────────────────────────────────────────────────────────
 if (!isset($_SESSION['usuario'])) {
@@ -16,17 +17,7 @@ function csrf_verify(): bool {
     return isset($_POST['csrf_token']) && hash_equals($_SESSION['csrf'] ?? '', $_POST['csrf_token']);
 }
 
-// ─── Tarifas (COP) ───────────────────────────────────────────────────────────
-const TARIFA_HORA_CARRO  = 3000;
-const TARIFA_HORA_MOTO   = 1500;
-const TARIFA_DIA_CARRO   = 20000;
-const TARIFA_DIA_MOTO    = 10000;
-const TARIFA_MES_CARRO   = 180000;
-const TARIFA_MES_MOTO    = 90000;
-
 // ─── Rol del usuario ─────────────────────────────────────────────────────────
-$rol_actual = $_SESSION['rol'] ?? 'operador';
-
 function es_admin(): bool {
     return ($_SESSION['rol'] ?? '') === 'admin';
 }
@@ -43,128 +34,127 @@ $vistas_validas = ['dashboard', 'ingreso', 'salida', 'historial', 'usuarios'];
 if (!in_array($vista, $vistas_validas, true)) $vista = 'dashboard';
 
 // Vistas exclusivas de admin
-if (in_array($vista, ['usuarios'], true)) solo_admin();
+if ($vista === 'usuarios') solo_admin();
+
+$msg = ['tipo' => '', 'texto' => ''];
 
 // Acceso denegado
-if (isset($_GET['acceso']) && $_GET['acceso'] === 'denegado') {
-    $msg = ['tipo'=>'error','texto'=>'No tienes permisos para acceder a esa sección.'];
+if (($_GET['acceso'] ?? '') === 'denegado') {
+    $msg = ['tipo' => 'error', 'texto' => 'No tienes permisos para acceder a esa sección.'];
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // PROCESAMIENTO DE FORMULARIOS (POST)
 // ═══════════════════════════════════════════════════════════════════════════════
-$msg = ['tipo' => '', 'texto' => ''];
+
+/** ¿El vehículo ya tiene una entrada sin salida? */
+function vehiculo_adentro(mysqli $conn, string $placa): bool {
+    $chk = $conn->prepare('SELECT id FROM vehiculos WHERE placa = ? AND fecha_salida IS NULL LIMIT 1');
+    $chk->bind_param('s', $placa);
+    $chk->execute();
+    $adentro = $chk->get_result()->num_rows > 0;
+    $chk->close();
+    return $adentro;
+}
+
+/** Registra la entrada de un vehículo y devuelve el id del movimiento. */
+function registrar_entrada(mysqli $conn, string $placa, string $tipo, string $modalidad, ?int $contratoId = null): int {
+    $fecha = date('Y-m-d H:i:s');
+    $ins = $conn->prepare(
+        'INSERT INTO vehiculos (placa, tipo, modalidad, fecha_ingreso, contrato_id) VALUES (?,?,?,?,?)'
+    );
+    $ins->bind_param('ssssi', $placa, $tipo, $modalidad, $fecha, $contratoId);
+    $ins->execute();
+    $id = $conn->insert_id;
+    $ins->close();
+    return $id;
+}
+
+/** Guarda un pago asociado a un movimiento. */
+function registrar_pago(mysqli $conn, int $vehiculoId, int $monto): void {
+    $fecha = date('Y-m-d H:i:s');
+    $pag = $conn->prepare('INSERT INTO pagos (vehiculo_id, monto, fecha_pago) VALUES (?,?,?)');
+    $pag->bind_param('iis', $vehiculoId, $monto, $fecha);
+    $pag->execute();
+    $pag->close();
+}
+
+function formato_pesos(int|float $monto): string {
+    return '$' . number_format($monto, 0, ',', '.');
+}
 
 // ── Registrar ingreso ────────────────────────────────────────────────────────
 if ($vista === 'ingreso' && $_SERVER['REQUEST_METHOD'] === 'POST') {
-    if (!csrf_verify()) { $msg = ['tipo'=>'error','texto'=>'Token inválido.']; }
-    else {
-        $placa     = strtoupper(trim($_POST['placa'] ?? ''));
-        $tipo      = $_POST['tipo'] ?? '';
-        $modalidad = $_POST['modalidad'] ?? '';
+    $placa     = strtoupper(trim($_POST['placa'] ?? ''));
+    $tipo      = $_POST['tipo'] ?? '';
+    $modalidad = $_POST['modalidad'] ?? '';
 
-        if (!preg_match('/^[A-Z0-9]{3,10}$/', $placa)) {
-            $msg = ['tipo'=>'error','texto'=>'Placa inválida. Usa solo letras y números (3-10 caracteres).'];
-        } elseif (!in_array($tipo, ['carro','moto'], true)) {
-            $msg = ['tipo'=>'error','texto'=>'Tipo de vehículo no válido.'];
-        } elseif (!in_array($modalidad, ['horas','días','mensual'], true)) {
-            $msg = ['tipo'=>'error','texto'=>'Modalidad no válida.'];
+    if (!csrf_verify()) {
+        $msg = ['tipo'=>'error','texto'=>'Token inválido. Recarga la página e intenta de nuevo.'];
+    } elseif (!preg_match('/^[A-Z0-9]{3,10}$/', $placa)) {
+        $msg = ['tipo'=>'error','texto'=>'Placa inválida. Usa solo letras y números (3-10 caracteres).'];
+    } elseif (!in_array($tipo, ['carro','moto'], true)) {
+        $msg = ['tipo'=>'error','texto'=>'Tipo de vehículo no válido.'];
+    } elseif (!in_array($modalidad, ['horas','días','mensual'], true)) {
+        $msg = ['tipo'=>'error','texto'=>'Modalidad no válida.'];
+    } elseif (vehiculo_adentro($conn, $placa)) {
+        $msg = ['tipo'=>'warning','texto'=>"El vehículo {$placa} ya está dentro del parqueadero."];
+    } elseif ($modalidad !== 'mensual') {
+        // ── Horas / días: solo se registra la entrada, el cobro es a la salida
+        registrar_entrada($conn, $placa, $tipo, $modalidad);
+        $msg = ['tipo'=>'success','texto'=>"Vehículo {$placa} registrado exitosamente."];
+    } else {
+        // ── Mensual: buscar un contrato activo para esta placa ───────────────
+        $chk = $conn->prepare(
+            'SELECT id, fecha_inicio FROM contratos_mensuales WHERE placa = ? AND activo = 1 LIMIT 1'
+        );
+        $chk->bind_param('s', $placa);
+        $chk->execute();
+        $contrato = $chk->get_result()->fetch_assoc();
+        $chk->close();
+
+        $diasRestantes = $contrato
+            ? dias_restantes_contrato(new DateTime($contrato['fecha_inicio']), new DateTime())
+            : 0;
+
+        if ($contrato && $diasRestantes > 0) {
+            // Contrato vigente: entra sin cobro
+            registrar_entrada($conn, $placa, $tipo, $modalidad, (int) $contrato['id']);
+            $msg = ['tipo'=>'info',
+                    'texto'=>"Mensualista {$placa} ingresado. Contrato vigente, vence en {$diasRestantes} día(s). Sin cobro adicional."];
         } else {
-
-            // ── Caso mensual: buscar contrato activo (no vencido) ────────────
-            if ($modalidad === 'mensual') {
-                $chkM = $conn->prepare(
-                    'SELECT id, fecha_ingreso FROM contratos_mensuales
-                     WHERE placa = ? AND activo = 1 LIMIT 1'
-                );
-                $chkM->bind_param('s', $placa);
-                $chkM->execute();
-                $contrato = $chkM->get_result()->fetch_assoc();
-                $chkM->close();
-
+            // Sin contrato o contrato vencido: se cierra el anterior y se cobra uno nuevo.
+            // Todo va en una transacción para no dejar datos a medias.
+            $conn->begin_transaction();
+            try {
                 if ($contrato) {
-                    // ¿Vence en más de 0 días? → contrato vigente
-                    $diasRestantes = (new DateTime($contrato['fecha_ingreso']))
-                        ->diff(new DateTime())->days;
-                    $diasRestantes = 30 - $diasRestantes;
-
-                    if ($diasRestantes > 0) {
-                        // Solo avisar, no cobrar — registrar movimiento de entrada
-                        $fecha = date('Y-m-d H:i:s');
-                        $ins = $conn->prepare(
-                            'INSERT INTO vehiculos (placa,tipo,modalidad,fecha_ingreso,contrato_id)
-                             VALUES (?,?,?,?,?)'
-                        );
-                        $ins->bind_param('ssssi', $placa, $tipo, $modalidad, $fecha, $contrato['id']);
-                        $ins->execute();
-                        $ins->close();
-                        $msg = ['tipo'=>'info',
-                                'texto'=>"Mensualista {$placa} ingresado. Contrato vigente — vence en {$diasRestantes} día(s). Sin cobro adicional."];
-                    } else {
-                        // Contrato vencido → cerrar el anterior y crear uno nuevo
-                        $conn->prepare('UPDATE contratos_mensuales SET activo=0 WHERE id=?')
-                             ->execute() || null;
-                        $upv = $conn->prepare('UPDATE contratos_mensuales SET activo=0 WHERE id=?');
-                        $upv->bind_param('i', $contrato['id']); $upv->execute(); $upv->close();
-                        goto nuevo_contrato_mensual;
-                    }
-                } else {
-                    nuevo_contrato_mensual:
-                    // Primer ingreso del mes → crear contrato y cobrar
-                    $fecha  = date('Y-m-d H:i:s');
-                    $esCarro = $tipo === 'carro';
-                    $monto  = $esCarro ? TARIFA_MES_CARRO : TARIFA_MES_MOTO;
-
-                    // Crear contrato mensual
-                    $ctr = $conn->prepare(
-                        'INSERT INTO contratos_mensuales (placa, tipo, fecha_inicio, activo) VALUES (?,?,?,1)'
-                    );
-                    $ctr->bind_param('sss', $placa, $tipo, $fecha);
-                    $ctr->execute();
-                    $contratoId = $conn->insert_id;
-                    $ctr->close();
-
-                    // Registrar movimiento de entrada
-                    $ins = $conn->prepare(
-                        'INSERT INTO vehiculos (placa,tipo,modalidad,fecha_ingreso,contrato_id)
-                         VALUES (?,?,?,?,?)'
-                    );
-                    $ins->bind_param('ssssi', $placa, $tipo, $modalidad, $fecha, $contratoId);
-                    $ins->execute();
-                    $vehiculoId = $conn->insert_id;
-                    $ins->close();
-
-                    // Registrar pago de la mensualidad
-                    $pag = $conn->prepare(
-                        'INSERT INTO pagos (vehiculo_id, monto, fecha_pago) VALUES (?,?,?)'
-                    );
-                    $pag->bind_param('ids', $vehiculoId, $monto, $fecha);
-                    $pag->execute();
-                    $pag->close();
-
-                    $montoFmt = '$' . number_format($monto, 0, ',', '.');
-                    $msg = ['tipo'=>'success',
-                            'texto'=>"Mensualidad de {$placa} registrada. Se cobró {$montoFmt} por 30 días.",
-                            'monto'=>$monto, 'placa'=>$placa, 'modalidad'=>'mensual'];
+                    $cerrar = $conn->prepare('UPDATE contratos_mensuales SET activo = 0 WHERE id = ?');
+                    $cerrar->bind_param('i', $contrato['id']);
+                    $cerrar->execute();
+                    $cerrar->close();
                 }
 
-            // ── Caso horas / días: lógica original ──────────────────────────
-            } else {
-                $chk = $conn->prepare('SELECT id FROM vehiculos WHERE placa=? AND fecha_salida IS NULL LIMIT 1');
-                $chk->bind_param('s', $placa);
-                $chk->execute();
-                if ($chk->get_result()->num_rows > 0) {
-                    $msg = ['tipo'=>'warning','texto'=>"El vehículo {$placa} ya está dentro del parqueadero."];
-                } else {
-                    $fecha = date('Y-m-d H:i:s');
-                    $ins = $conn->prepare('INSERT INTO vehiculos (placa,tipo,modalidad,fecha_ingreso) VALUES (?,?,?,?)');
-                    $ins->bind_param('ssss', $placa, $tipo, $modalidad, $fecha);
-                    $msg = $ins->execute()
-                        ? ['tipo'=>'success','texto'=>"Vehículo {$placa} registrado exitosamente."]
-                        : ['tipo'=>'error',  'texto'=>'Error al registrar. Intenta de nuevo.'];
-                    $ins->close();
-                }
-                $chk->close();
+                $fecha = date('Y-m-d H:i:s');
+                $ctr = $conn->prepare(
+                    'INSERT INTO contratos_mensuales (placa, tipo, fecha_inicio, activo) VALUES (?,?,?,1)'
+                );
+                $ctr->bind_param('sss', $placa, $tipo, $fecha);
+                $ctr->execute();
+                $contratoId = $conn->insert_id;
+                $ctr->close();
+
+                $monto      = tarifa_mensual($tipo);
+                $vehiculoId = registrar_entrada($conn, $placa, $tipo, $modalidad, $contratoId);
+                registrar_pago($conn, $vehiculoId, $monto);
+
+                $conn->commit();
+                $msg = ['tipo'=>'success',
+                        'texto'=>"Mensualidad de {$placa} registrada. Se cobró " . formato_pesos($monto) . ' por ' . DIAS_MENSUALIDAD . ' días.',
+                        'monto'=>$monto, 'placa'=>$placa, 'modalidad'=>'mensual'];
+            } catch (mysqli_sql_exception $e) {
+                $conn->rollback();
+                error_log('[Parqeo] Error al registrar mensualidad: ' . $e->getMessage());
+                $msg = ['tipo'=>'error','texto'=>'No se pudo registrar la mensualidad. Intenta de nuevo.'];
             }
         }
     }
@@ -172,12 +162,12 @@ if ($vista === 'ingreso' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
 // ── Registrar salida ─────────────────────────────────────────────────────────
 if ($vista === 'salida' && $_SERVER['REQUEST_METHOD'] === 'POST') {
-    if (!csrf_verify()) { $msg = ['tipo'=>'error','texto'=>'Token inválido.']; }
+    if (!csrf_verify()) { $msg = ['tipo'=>'error','texto'=>'Token inválido. Recarga la página e intenta de nuevo.']; }
     else {
         $placa = strtoupper(trim($_POST['placa'] ?? ''));
         $stmt  = $conn->prepare(
             'SELECT id, tipo, modalidad, fecha_ingreso FROM vehiculos
-             WHERE placa=? AND fecha_salida IS NULL LIMIT 1'
+             WHERE placa = ? AND fecha_salida IS NULL LIMIT 1'
         );
         $stmt->bind_param('s', $placa);
         $stmt->execute();
@@ -187,45 +177,31 @@ if ($vista === 'salida' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!$v) {
             $msg = ['tipo'=>'error','texto'=>"No se encontró {$placa} con entrada activa."];
         } else {
-            $salida_str   = date('Y-m-d H:i:s');
-            $fechaSalida  = new DateTime($salida_str);
-            $fechaIngreso = new DateTime($v['fecha_ingreso']);
-            $diff         = $fechaIngreso->diff($fechaSalida);
+            $salida = new DateTime();
+            $monto  = calcular_cobro($v['tipo'], $v['modalidad'], new DateTime($v['fecha_ingreso']), $salida);
+            $salidaStr = $salida->format('Y-m-d H:i:s');
 
-            // Cerrar el movimiento de entrada
-            $upd = $conn->prepare('UPDATE vehiculos SET fecha_salida=? WHERE id=?');
-            $upd->bind_param('si', $salida_str, $v['id']);
-            $upd->execute();
-            $upd->close();
+            $conn->begin_transaction();
+            try {
+                $upd = $conn->prepare('UPDATE vehiculos SET fecha_salida = ? WHERE id = ?');
+                $upd->bind_param('si', $salidaStr, $v['id']);
+                $upd->execute();
+                $upd->close();
 
-            // ── Mensual: solo registrar salida, sin cobro ────────────────────
-            if ($v['modalidad'] === 'mensual') {
-                $msg = ['tipo'=>'success',
-                        'texto'=>"Salida de {$placa} registrada. Mensualista — sin cobro adicional.",
-                        'placa'=>$placa, 'modalidad'=>'mensual', 'monto'=>0];
-
-            // ── Horas / días: calcular y cobrar ──────────────────────────────
-            } else {
-                $esCarro    = $v['tipo'] === 'carro';
-                $totalHoras = ($diff->days * 24) + $diff->h + ($diff->i > 0 ? 1 : 0);
-                $totalHoras = max(1, $totalHoras);
-
-                if ($v['modalidad'] === 'horas') {
-                    $monto = $totalHoras * ($esCarro ? TARIFA_HORA_CARRO : TARIFA_HORA_MOTO);
-                } else {
-                    $dias  = max(1, $diff->days + ($diff->h > 0 || $diff->i > 0 ? 1 : 0));
-                    $monto = $dias * ($esCarro ? TARIFA_DIA_CARRO : TARIFA_DIA_MOTO);
+                if ($monto > 0) {
+                    registrar_pago($conn, (int) $v['id'], $monto);
                 }
+                $conn->commit();
 
-                $pag = $conn->prepare('INSERT INTO pagos (vehiculo_id, monto, fecha_pago) VALUES (?,?,?)');
-                $pag->bind_param('ids', $v['id'], $monto, $salida_str);
-                $pag->execute();
-                $pag->close();
-
-                $montoFmt = '$' . number_format($monto, 0, ',', '.');
-                $msg = ['tipo'=>'success',
-                        'texto'=>"Salida de {$placa} registrada. Total a pagar: {$montoFmt}",
-                        'monto'=>$monto, 'placa'=>$placa, 'modalidad'=>$v['modalidad']];
+                $msg = $v['modalidad'] === 'mensual'
+                    ? ['tipo'=>'success', 'texto'=>"Salida de {$placa} registrada. Mensualista, sin cobro adicional.",
+                       'placa'=>$placa, 'modalidad'=>'mensual', 'monto'=>0]
+                    : ['tipo'=>'success', 'texto'=>"Salida de {$placa} registrada. Total a pagar: " . formato_pesos($monto),
+                       'monto'=>$monto, 'placa'=>$placa, 'modalidad'=>$v['modalidad']];
+            } catch (mysqli_sql_exception $e) {
+                $conn->rollback();
+                error_log('[Parqeo] Error al registrar salida: ' . $e->getMessage());
+                $msg = ['tipo'=>'error','texto'=>'No se pudo registrar la salida. Intenta de nuevo.'];
             }
         }
     }
@@ -236,49 +212,56 @@ if ($vista === 'historial' && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_P
     solo_admin();
     if (!csrf_verify()) { $msg = ['tipo'=>'error','texto'=>'Token inválido.']; }
     else {
-        $del_id = (int)$_POST['eliminar_id'];
+        // Los pagos asociados se borran en cascada (ver parqeo.sql)
+        $del_id = (int) $_POST['eliminar_id'];
         $del = $conn->prepare('DELETE FROM vehiculos WHERE id = ?');
         $del->bind_param('i', $del_id);
-        $msg = $del->execute()
+        $del->execute();
+        $msg = $del->affected_rows > 0
             ? ['tipo'=>'success','texto'=>'Registro eliminado correctamente.']
-            : ['tipo'=>'error',  'texto'=>'No se pudo eliminar el registro.'];
+            : ['tipo'=>'error',  'texto'=>'No se encontró el registro.'];
         $del->close();
     }
 }
 
 // ── Gestión de usuarios (solo admin) ─────────────────────────────────────────
 if ($vista === 'usuarios' && $_SERVER['REQUEST_METHOD'] === 'POST') {
-    solo_admin();
     if (!csrf_verify()) { $msg = ['tipo'=>'error','texto'=>'Token inválido.']; }
     else {
         $accion = $_POST['accion'] ?? '';
 
         // Crear usuario
         if ($accion === 'crear') {
-            $nuevo_user = trim($_POST['nuevo_usuario'] ?? '');
+            $nuevo_user  = trim($_POST['nuevo_usuario'] ?? '');
             $nueva_clave = $_POST['nueva_clave'] ?? '';
-            $nuevo_rol  = $_POST['nuevo_rol'] ?? 'operador';
+            $nuevo_rol   = $_POST['nuevo_rol'] ?? 'operador';
 
-            if (strlen($nuevo_user) < 3) {
-                $msg = ['tipo'=>'error','texto'=>'El usuario debe tener al menos 3 caracteres.'];
+            if (!preg_match('/^[A-Za-z0-9_.-]{3,50}$/', $nuevo_user)) {
+                $msg = ['tipo'=>'error','texto'=>'El usuario debe tener entre 3 y 50 caracteres (letras, números, punto, guion).'];
             } elseif (strlen($nueva_clave) < 6) {
                 $msg = ['tipo'=>'error','texto'=>'La contraseña debe tener al menos 6 caracteres.'];
             } elseif (!in_array($nuevo_rol, ['admin','operador'], true)) {
                 $msg = ['tipo'=>'error','texto'=>'Rol no válido.'];
             } else {
                 $hash = password_hash($nueva_clave, PASSWORD_DEFAULT);
-                $ins  = $conn->prepare('INSERT INTO usuarios (usuario, contrasena, rol) VALUES (?,?,?)');
-                $ins->bind_param('sss', $nuevo_user, $hash, $nuevo_rol);
-                $msg = $ins->execute()
-                    ? ['tipo'=>'success','texto'=>"Usuario '{$nuevo_user}' creado correctamente."]
-                    : ['tipo'=>'error',  'texto'=>'Ya existe un usuario con ese nombre.'];
-                $ins->close();
+                try {
+                    $ins = $conn->prepare('INSERT INTO usuarios (usuario, contrasena, rol) VALUES (?,?,?)');
+                    $ins->bind_param('sss', $nuevo_user, $hash, $nuevo_rol);
+                    $ins->execute();
+                    $ins->close();
+                    $msg = ['tipo'=>'success','texto'=>"Usuario '{$nuevo_user}' creado correctamente."];
+                } catch (mysqli_sql_exception $e) {
+                    // 1062 = registro duplicado (el usuario ya existe)
+                    $msg = ['tipo'=>'error','texto'=> $e->getCode() === 1062
+                        ? 'Ya existe un usuario con ese nombre.'
+                        : 'No se pudo crear el usuario.'];
+                }
             }
         }
 
         // Cambiar contraseña
         if ($accion === 'cambiar_clave') {
-            $uid       = (int)($_POST['uid'] ?? 0);
+            $uid       = (int) ($_POST['uid'] ?? 0);
             $new_clave = $_POST['clave_nueva'] ?? '';
 
             if ($uid === 0) {
@@ -287,7 +270,7 @@ if ($vista === 'usuarios' && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 $msg = ['tipo'=>'error','texto'=>'La contraseña debe tener al menos 6 caracteres.'];
             } else {
                 $hash = password_hash($new_clave, PASSWORD_DEFAULT);
-                $upd  = $conn->prepare('UPDATE usuarios SET contrasena=? WHERE id=?');
+                $upd  = $conn->prepare('UPDATE usuarios SET contrasena = ? WHERE id = ?');
                 $upd->bind_param('si', $hash, $uid);
                 $upd->execute(); $upd->close();
                 $msg = ['tipo'=>'success','texto'=>'Contraseña actualizada correctamente.'];
@@ -296,11 +279,11 @@ if ($vista === 'usuarios' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
         // Eliminar usuario
         if ($accion === 'eliminar') {
-            $uid = (int)($_POST['uid'] ?? 0);
-            if ($uid === ($_SESSION['usuario_id'] ?? 0)) {
+            $uid = (int) ($_POST['uid'] ?? 0);
+            if ($uid === (int) ($_SESSION['usuario_id'] ?? 0)) {
                 $msg = ['tipo'=>'error','texto'=>'No puedes eliminarte a ti mismo.'];
             } elseif ($uid > 0) {
-                $del = $conn->prepare('DELETE FROM usuarios WHERE id=?');
+                $del = $conn->prepare('DELETE FROM usuarios WHERE id = ?');
                 $del->bind_param('i', $uid);
                 $del->execute(); $del->close();
                 $msg = ['tipo'=>'success','texto'=>'Usuario eliminado.'];
@@ -312,66 +295,67 @@ if ($vista === 'usuarios' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 // ═══════════════════════════════════════════════════════════════════════════════
 // DATOS PARA VISTAS
 // ═══════════════════════════════════════════════════════════════════════════════
-$hoy = date('Y-m-d');
+
+// Mensualidades vencidas: contratos activos con más de 30 días.
+// Se usan en el dashboard y en las alertas del menú lateral.
+$alertas = [];
+$r_alertas = $conn->query(
+    'SELECT placa, DATEDIFF(NOW(), fecha_inicio) AS dias
+     FROM contratos_mensuales
+     WHERE activo = 1 AND fecha_inicio < NOW() - INTERVAL ' . DIAS_MENSUALIDAD . ' DAY
+     ORDER BY fecha_inicio ASC'
+);
+while ($row = $r_alertas->fetch_assoc()) {
+    $alertas[] = ['placa' => $row['placa'], 'dias' => (int) $row['dias']];
+}
 
 if ($vista === 'dashboard') {
-    $r1 = $conn->query("SELECT COUNT(*) c FROM vehiculos WHERE DATE(fecha_ingreso)='$hoy'");
-    $totalHoy = (int)$r1->fetch_assoc()['c'];
-
-    $r2 = $conn->query("SELECT COUNT(*) c FROM vehiculos WHERE fecha_salida IS NULL");
-    $activos = (int)$r2->fetch_assoc()['c'];
-
-    $r3 = $conn->query("SELECT COALESCE(SUM(monto),0) s FROM pagos WHERE DATE(fecha_pago)='$hoy'");
-    $totalPagado = (float)$r3->fetch_assoc()['s'];
-
-    // Mensualidades vencidas
-    $r4 = $conn->query("SELECT fecha_ingreso FROM vehiculos WHERE modalidad='mensual' AND fecha_salida IS NULL");
-    $vencidas = 0;
-    while ($row = $r4->fetch_assoc()) {
-        $fi = new DateTime($row['fecha_ingreso']);
-        if ($fi->diff(new DateTime())->days > 30) $vencidas++;
-    }
+    $totalHoy    = (int)   $conn->query('SELECT COUNT(*) c FROM vehiculos WHERE DATE(fecha_ingreso) = CURDATE()')->fetch_assoc()['c'];
+    $activos     = (int)   $conn->query('SELECT COUNT(*) c FROM vehiculos WHERE fecha_salida IS NULL')->fetch_assoc()['c'];
+    $totalPagado = (float) $conn->query('SELECT COALESCE(SUM(monto),0) s FROM pagos WHERE DATE(fecha_pago) = CURDATE()')->fetch_assoc()['s'];
+    $vencidas    = count($alertas);
 
     // Últimos 5 ingresos
-    $r5 = $conn->query("SELECT placa, tipo, modalidad, fecha_ingreso, fecha_salida FROM vehiculos ORDER BY fecha_ingreso DESC LIMIT 5");
-    $ultimos = $r5->fetch_all(MYSQLI_ASSOC);
+    $ultimos = $conn->query(
+        'SELECT placa, tipo, modalidad, fecha_ingreso, fecha_salida FROM vehiculos ORDER BY fecha_ingreso DESC LIMIT 5'
+    )->fetch_all(MYSQLI_ASSOC);
 }
 
 if ($vista === 'historial') {
     $filtro_placa = strtoupper(trim($_GET['placa'] ?? ''));
     $filtro_fecha = $_GET['fecha'] ?? '';
+    if ($filtro_fecha !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $filtro_fecha)) {
+        $filtro_fecha = '';
+    }
 
     $where = '1=1';
     $params = [];
     $types  = '';
 
     if ($filtro_placa !== '') {
-        $like = "%{$filtro_placa}%";
         $where .= ' AND v.placa LIKE ?';
-        $params[] = $like; $types .= 's';
+        $params[] = "%{$filtro_placa}%"; $types .= 's';
     }
     if ($filtro_fecha !== '') {
         $where .= ' AND DATE(v.fecha_ingreso) = ?';
         $params[] = $filtro_fecha; $types .= 's';
     }
 
+    // Un movimiento puede tener como máximo un pago, pero se suma por seguridad
     $sql = "SELECT v.id, v.placa, v.tipo, v.modalidad, v.fecha_ingreso, v.fecha_salida,
-                   p.monto
+                   SUM(p.monto) AS monto
             FROM vehiculos v
             LEFT JOIN pagos p ON v.id = p.vehiculo_id
             WHERE $where
+            GROUP BY v.id
             ORDER BY v.fecha_ingreso DESC
             LIMIT 100";
 
-    if ($params) {
-        $stmt = $conn->prepare($sql);
-        $stmt->bind_param($types, ...$params);
-        $stmt->execute();
-        $historial = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
-        $stmt->close();
-    } else {
-        $historial = $conn->query($sql)->fetch_all(MYSQLI_ASSOC);
-    }
+    $stmt = $conn->prepare($sql);
+    if ($params) $stmt->bind_param($types, ...$params);
+    $stmt->execute();
+    $historial = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
+    $stmt->close();
 }
 
 if ($vista === 'usuarios') {
@@ -380,17 +364,9 @@ if ($vista === 'usuarios') {
     )->fetch_all(MYSQLI_ASSOC);
 }
 
-// Alertas para el sidebar
-$r_alertas = $conn->query("SELECT placa, fecha_ingreso FROM vehiculos WHERE modalidad='mensual' AND fecha_salida IS NULL");
-$alertas = [];
-while ($row = $r_alertas->fetch_assoc()) {
-    $dias = (new DateTime($row['fecha_ingreso']))->diff(new DateTime())->days;
-    if ($dias > 30) $alertas[] = ['placa' => $row['placa'], 'dias' => $dias];
-}
-
 // ─── Helper de escape ────────────────────────────────────────────────────────
-function e(string $s): string {
-    return htmlspecialchars($s, ENT_QUOTES, 'UTF-8');
+function e(?string $s): string {
+    return htmlspecialchars($s ?? '', ENT_QUOTES, 'UTF-8');
 }
 ?>
 <!DOCTYPE html>
@@ -469,9 +445,13 @@ function e(string $s): string {
         <span class="user-role"><?= e($_SESSION['rol'] ?? 'operador') ?></span>
       </div>
     </div>
-    <a href="login.php?logout=1" class="btn-logout" title="Cerrar sesión">
-      <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M6 2H3a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3M11 11l3-3-3-3M14 8H6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    </a>
+    <form method="POST" action="login.php" class="logout-form">
+      <input type="hidden" name="accion" value="logout">
+      <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+      <button type="submit" class="btn-logout" title="Cerrar sesión" aria-label="Cerrar sesión">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M6 2H3a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3M11 11l3-3-3-3M14 8H6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </form>
   </div>
 </aside>
 

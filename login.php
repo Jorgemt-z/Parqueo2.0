@@ -1,10 +1,20 @@
 <?php
 session_start();
-include 'conexion.php';
+require 'conexion.php';
 
-// ─── Logout ──────────────────────────────────────────────────────────────────
-if (isset($_GET['logout'])) {
-    session_destroy();
+function csrf_token(): string {
+    return $_SESSION['csrf'] ??= bin2hex(random_bytes(16));
+}
+function csrf_verify(): bool {
+    return isset($_POST['csrf_token']) && hash_equals($_SESSION['csrf'] ?? '', $_POST['csrf_token']);
+}
+
+// ─── Logout (por POST y con token, para que un enlace externo no cierre la sesión)
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['accion'] ?? '') === 'logout') {
+    if (csrf_verify()) {
+        $_SESSION = [];
+        session_destroy();
+    }
     header('Location: login.php');
     exit();
 }
@@ -15,38 +25,59 @@ if (isset($_SESSION['usuario'])) {
     exit();
 }
 
+// ─── Límite de intentos: 5 fallos bloquean el login por 5 minutos ───────────
+const MAX_INTENTOS   = 5;
+const BLOQUEO_SEGUNDOS = 300;
+
+$bloqueadoHasta = $_SESSION['bloqueado_hasta'] ?? 0;
+$bloqueado      = $bloqueadoHasta > time();
+
 // ─── Procesar login ───────────────────────────────────────────────────────────
 $error = '';
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $usuario = trim($_POST['usuario'] ?? '');
     $clave   = $_POST['clave'] ?? '';
 
-    if ($usuario === '' || $clave === '') {
+    if ($bloqueado) {
+        $minutos = (int) ceil(($bloqueadoHasta - time()) / 60);
+        $error = "Demasiados intentos fallidos. Intenta de nuevo en {$minutos} minuto(s).";
+    } elseif (!csrf_verify()) {
+        $error = 'La sesión expiró. Recarga la página e intenta de nuevo.';
+    } elseif ($usuario === '' || $clave === '') {
         $error = 'Por favor completa todos los campos.';
     } else {
         $stmt = $conn->prepare('SELECT id, usuario, contrasena, rol FROM usuarios WHERE usuario = ? LIMIT 1');
         $stmt->bind_param('s', $usuario);
         $stmt->execute();
-        $res  = $stmt->get_result();
-        $fila = $res->fetch_assoc();
+        $fila = $stmt->get_result()->fetch_assoc();
+        $stmt->close();
 
-        // Soporta tanto password_hash como texto plano (migración progresiva)
-        $ok = $fila && (
-            password_verify($clave, $fila['contrasena']) ||
-            $clave === $fila['contrasena']
-        );
+        // Solo se aceptan contraseñas cifradas con password_hash()
+        if ($fila && password_verify($clave, $fila['contrasena'])) {
+            // Si PHP recomienda un algoritmo más fuerte, se actualiza el hash
+            if (password_needs_rehash($fila['contrasena'], PASSWORD_DEFAULT)) {
+                $nuevo = password_hash($clave, PASSWORD_DEFAULT);
+                $upd = $conn->prepare('UPDATE usuarios SET contrasena = ? WHERE id = ?');
+                $upd->bind_param('si', $nuevo, $fila['id']);
+                $upd->execute();
+                $upd->close();
+            }
 
-        if ($ok) {
             session_regenerate_id(true);
+            unset($_SESSION['intentos'], $_SESSION['bloqueado_hasta']);
             $_SESSION['usuario']    = $fila['usuario'];
-            $_SESSION['usuario_id'] = $fila['id'];
+            $_SESSION['usuario_id'] = (int) $fila['id'];
             $_SESSION['rol']        = $fila['rol'];
             header('Location: app.php');
             exit();
-        } else {
-            $error = 'Usuario o contraseña incorrectos.';
         }
-        $stmt->close();
+
+        $_SESSION['intentos'] = ($_SESSION['intentos'] ?? 0) + 1;
+        if ($_SESSION['intentos'] >= MAX_INTENTOS) {
+            $_SESSION['bloqueado_hasta'] = time() + BLOQUEO_SEGUNDOS;
+            $_SESSION['intentos'] = 0;
+        }
+        $error = 'Usuario o contraseña incorrectos.';
     }
 }
 ?>
@@ -96,7 +127,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       <?php endif; ?>
 
       <form method="POST" action="login.php" class="login-form" novalidate>
-        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf'] ??= bin2hex(random_bytes(16)), ENT_QUOTES) ?>">
+        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(csrf_token(), ENT_QUOTES) ?>">
 
         <div class="field-group">
           <label for="usuario">Usuario</label>
@@ -121,7 +152,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       </form>
     </div>
 
-    <p class="login-footer">Parqeo v2.0 &mdash; Proyecto de Grados - SENA &copy; <?= date('Y') ?></p>
+    <p class="login-footer">Parqeo v2.0 &mdash; Proyecto de grado &middot; SENA &copy; <?= date('Y') ?></p>
   </main>
 
 </body>

@@ -369,7 +369,9 @@ input, select { font-family: inherit; }
   display: flex; align-items: center; justify-content: center;
   color: var(--text-3); flex-shrink: 0;
   transition: all 0.15s;
+  cursor: pointer; padding: 0; font: inherit;
 }
+.logout-form { margin: 0; display: flex; }
 .btn-logout:hover { background: var(--red-dim); border-color: rgba(239,68,68,0.3); color: var(--red); }
 
 /* ── Main Content ─────────────────────────────────────────────────────────── */

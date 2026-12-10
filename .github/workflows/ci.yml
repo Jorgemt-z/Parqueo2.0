@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pruebas:
+    name: Sintaxis, pruebas unitarias y prueba de punta a punta
+    runs-on: ubuntu-latest
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: mysqli
+
+      - name: Revisar la sintaxis de todos los archivos PHP
+        run: find . -name '*.php' -print0 | xargs -0 -n1 php -l
+
+      - name: Pruebas unitarias de las tarifas
+        run: php tests/tarifas_test.php
+
+      - name: Crear la base de datos con datos de prueba
+        run: mysql -h 127.0.0.1 -uroot -proot --default-character-set=utf8mb4 < parqeo.sql
+
+      - name: Iniciar la aplicación
+        env:
+          DB_HOST: 127.0.0.1
+          DB_PASS: root
+        run: |
+          php -S 127.0.0.1:8000 > server.log 2>&1 &
+          sleep 2
+
+      - name: Prueba de punta a punta
+        run: bash tests/smoke.sh
+
+      - name: Log del servidor (si algo falla)
+        if: failure()
+        run: cat server.log

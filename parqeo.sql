@@ -14,13 +14,26 @@ USE parqeo;
 CREATE TABLE IF NOT EXISTS usuarios (
   id          INT UNSIGNED     NOT NULL AUTO_INCREMENT,
   usuario     VARCHAR(50)      NOT NULL UNIQUE,
-  contrasena  VARCHAR(255)     NOT NULL,          -- usar password_hash()
+  contrasena  VARCHAR(255)     NOT NULL,          -- hash generado con password_hash()
   rol         ENUM('admin','operador') NOT NULL DEFAULT 'operador',
   creado_en   DATETIME         NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id)
 ) ENGINE=InnoDB;
 
--- ─── Tabla: vehiculos ────────────────────────────────────────────────────────
+-- ─── Tabla: contratos_mensuales ─────────────────────────────────────────────
+-- Un contrato por placa y mes. Mientras está activo y no han pasado 30 días,
+-- el vehículo entra y sale sin pagar.
+CREATE TABLE IF NOT EXISTS contratos_mensuales (
+  id            INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  placa         VARCHAR(10)  NOT NULL,
+  tipo          ENUM('carro','moto') NOT NULL,
+  fecha_inicio  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  activo        TINYINT(1)   NOT NULL DEFAULT 1,
+  PRIMARY KEY (id),
+  INDEX idx_contrato_placa (placa, activo)
+) ENGINE=InnoDB;
+
+-- ─── Tabla: vehiculos (cada fila es un movimiento de entrada/salida) ─────────
 CREATE TABLE IF NOT EXISTS vehiculos (
   id             INT UNSIGNED NOT NULL AUTO_INCREMENT,
   placa          VARCHAR(10)  NOT NULL,
@@ -28,10 +41,14 @@ CREATE TABLE IF NOT EXISTS vehiculos (
   modalidad      ENUM('horas','días','mensual') NOT NULL,
   fecha_ingreso  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
   fecha_salida   DATETIME     NULL DEFAULT NULL,
+  contrato_id    INT UNSIGNED NULL DEFAULT NULL,
   PRIMARY KEY (id),
   INDEX idx_placa        (placa),
   INDEX idx_activos      (fecha_salida),
-  INDEX idx_fecha_ing    (fecha_ingreso)
+  INDEX idx_fecha_ing    (fecha_ingreso),
+  CONSTRAINT fk_vehiculo_contrato
+    FOREIGN KEY (contrato_id) REFERENCES contratos_mensuales(id)
+    ON DELETE SET NULL ON UPDATE CASCADE
 ) ENGINE=InnoDB;
 
 -- ─── Tabla: pagos ────────────────────────────────────────────────────────────
@@ -51,26 +68,31 @@ CREATE TABLE IF NOT EXISTS pagos (
 --  DATOS DE PRUEBA
 -- ═══════════════════════════════════════════════════════════════════════════
 
--- Usuario admin  →  contraseña: 1234
+-- Usuario admin    → contraseña: 1234
 -- Usuario operador → contraseña: abcd
 -- (hashes generados con password_hash en PHP)
 INSERT INTO usuarios (usuario, contrasena, rol) VALUES
-  ('admin',    '$2y$12$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'admin'),
-  ('operador', '$2y$12$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'operador');
+  ('admin',    '$2y$10$Qr4ETcEKDBRgs8I3.xyDy.lDCFGodfcbwT9TIae1nG6G525ga9j7.', 'admin'),
+  ('operador', '$2y$10$Tw1N7dgYuNGAAqeo7GYGpe1wZXWcJjuUmAYLj0C6IrULYMrvolnVq', 'operador');
 
--- Nota: el hash de arriba corresponde a la contraseña "password".
--- Para producción, genera tus propios hashes así en PHP:
+-- Para producción, cambia estas contraseñas desde "Gestión de usuarios"
+-- o genera tus propios hashes así en PHP:
 --   echo password_hash('tu_clave', PASSWORD_DEFAULT);
 
--- Vehículos de prueba (algunos activos, algunos con salida)
-INSERT INTO vehiculos (placa, tipo, modalidad, fecha_ingreso, fecha_salida) VALUES
-  ('ABC123', 'carro', 'horas',   NOW() - INTERVAL 2 HOUR,  NULL),
-  ('XYZ789', 'moto',  'días',    NOW() - INTERVAL 1 DAY,   NULL),
-  ('JKL456', 'carro', 'mensual', NOW() - INTERVAL 32 DAY,  NULL),
-  ('MNO321', 'moto',  'horas',   NOW() - INTERVAL 5 HOUR,  NOW() - INTERVAL 1 HOUR),
-  ('PQR654', 'carro', 'días',    NOW() - INTERVAL 3 DAY,   NOW() - INTERVAL 6 HOUR);
+-- Contrato mensual vencido (para ver la alerta en el dashboard)
+INSERT INTO contratos_mensuales (id, placa, tipo, fecha_inicio, activo) VALUES
+  (1, 'JKL456', 'carro', NOW() - INTERVAL 32 DAY, 1);
 
--- Pagos de los vehículos que ya salieron
+-- Vehículos de prueba (algunos activos, algunos con salida)
+INSERT INTO vehiculos (id, placa, tipo, modalidad, fecha_ingreso, fecha_salida, contrato_id) VALUES
+  (1, 'ABC123', 'carro', 'horas',   NOW() - INTERVAL 2 HOUR,  NULL,                    NULL),
+  (2, 'XYZ789', 'moto',  'días',    NOW() - INTERVAL 1 DAY,   NULL,                    NULL),
+  (3, 'JKL456', 'carro', 'mensual', NOW() - INTERVAL 32 DAY,  NULL,                    1),
+  (4, 'MNO321', 'moto',  'horas',   NOW() - INTERVAL 5 HOUR,  NOW() - INTERVAL 1 HOUR, NULL),
+  (5, 'PQR654', 'carro', 'días',    NOW() - INTERVAL 3 DAY,   NOW() - INTERVAL 6 HOUR, NULL);
+
+-- Pagos: la mensualidad se cobra al ingresar; horas y días al salir
 INSERT INTO pagos (vehiculo_id, monto, fecha_pago) VALUES
-  (4, 6000.00,  NOW() - INTERVAL 1 HOUR),
-  (5, 60000.00, NOW() - INTERVAL 6 HOUR);
+  (3, 180000.00, NOW() - INTERVAL 32 DAY),
+  (4, 6000.00,   NOW() - INTERVAL 1 HOUR),
+  (5, 60000.00,  NOW() - INTERVAL 6 HOUR);
